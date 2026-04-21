@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { hasEnv, supabase } from './supabase';
 
 const tables = {
@@ -167,6 +167,9 @@ function App() {
   const [data, setData] = useState(EMPTY_DATA);
   const [loginForm, setLoginForm] = useState({ email: '', password: '' });
   const [range, setRange] = useState({ from: monthStart, to: today });
+  const authInitDoneRef = useRef(false);
+  const lastHydratedUserRef = useRef(null);
+  const sessionHandlerBusyRef = useRef(false);
 
   const [forms, setForms] = useState({
     direction: { name: '' },
@@ -219,38 +222,87 @@ function App() {
     debtPayment: {},
   });
 
-  useEffect(() => {
+    useEffect(() => {
     if (!hasEnv) {
       setLoading(false);
       return;
     }
 
-    let ignore = false;
+    let cancelled = false;
 
-    supabase.auth.getSession().then(async ({ data: authData }) => {
-      if (ignore) return;
-      setSession(authData.session || null);
-      if (authData.session) {
-        await hydrate(authData.session.user.id);
-      } else {
+    const applySignedOut = () => {
+      if (cancelled) return;
+      setSession(null);
+      setProfile(null);
+      setData(EMPTY_DATA);
+      lastHydratedUserRef.current = null;
+      setLoading(false);
+    };
+
+    const applySignedIn = async (currentSession) => {
+      if (cancelled || !currentSession?.user?.id) {
+        applySignedOut();
+        return;
+      }
+
+      const userId = currentSession.user.id;
+      setSession(currentSession);
+
+      if (lastHydratedUserRef.current === userId && authInitDoneRef.current) {
         setLoading(false);
+        return;
+      }
+
+      if (sessionHandlerBusyRef.current) return;
+      sessionHandlerBusyRef.current = true;
+
+      try {
+        await hydrate(userId);
+        lastHydratedUserRef.current = userId;
+        authInitDoneRef.current = true;
+      } finally {
+        sessionHandlerBusyRef.current = false;
+      }
+    };
+
+    const { data: listener } = supabase.auth.onAuthStateChange((event, currentSession) => {
+      if (cancelled) return;
+
+      if (event === 'INITIAL_SESSION') {
+        if (currentSession) {
+          void applySignedIn(currentSession);
+        } else {
+          applySignedOut();
+          authInitDoneRef.current = true;
+        }
+        return;
+      }
+
+      if (!authInitDoneRef.current) return;
+
+      if (event === 'SIGNED_OUT') {
+        applySignedOut();
+        return;
+      }
+
+      if (
+        event === 'SIGNED_IN' ||
+        event === 'TOKEN_REFRESHED' ||
+        event === 'USER_UPDATED'
+      ) {
+        void applySignedIn(currentSession);
       }
     });
 
-    const { data: listener } = supabase.auth.onAuthStateChange(async (_event, currentSession) => {
-      if (ignore) return;
-      setSession(currentSession || null);
-      if (currentSession) {
-        await hydrate(currentSession.user.id);
-      } else {
-        setProfile(null);
-        setData(EMPTY_DATA);
+    const failSafe = window.setTimeout(() => {
+      if (!cancelled) {
         setLoading(false);
       }
-    });
+    }, 8000);
 
     return () => {
-      ignore = true;
+      cancelled = true;
+      window.clearTimeout(failSafe);
       listener.subscription.unsubscribe();
     };
   }, []);
